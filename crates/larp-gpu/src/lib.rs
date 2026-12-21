@@ -65,6 +65,9 @@ pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
+// Its interface pass serves DittoSR, which this fork does not have.
+#[allow(dead_code)]
+mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -227,4 +230,27 @@ fn enabled_by_default(name: &str) -> bool {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
     })
+}
+
+/// When the title first showed its world (a frame of 500 draws or more):
+/// after its logos, intro movies and start menus, which draw a few dozen.
+/// `None` until then. Ported from larp: a launcher can wait for this line of
+/// the log before starting its tools.
+pub fn world_since() -> Option<std::time::Instant> {
+    WORLD_SINCE.get().copied()
+}
+
+static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// At a present: the draws run on the host so far.
+pub(crate) fn world_frame(drawn: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let before = LAST.swap(drawn, Relaxed);
+    if WORLD_SINCE.get().is_none()
+        && drawn.saturating_sub(before) >= 500
+        && WORLD_SINCE.set(std::time::Instant::now()).is_ok()
+    {
+        tracing::info!("the world: the first frame of 500 draws or more");
+    }
 }

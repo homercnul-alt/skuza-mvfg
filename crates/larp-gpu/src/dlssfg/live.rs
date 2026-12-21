@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
+use super::{DLSS_MOST_GENERATED, DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
 use crate::streamline::{self, Cause};
 
 /// The generators F10 offers. XeSS is not a [`Generator`]: its swap chain
@@ -177,12 +177,12 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         (out(dlss.err()), out(fsr.err()))
     } else {
         (
-            dlss.map(|(most, known)| Cap { most: most + 1, known: known || most == MOST_GENERATED }),
+            dlss.map(|(most, known)| Cap { most: most + 1, known: known || most == DLSS_MOST_GENERATED }),
             fsr.map(|most| Cap { most: most + 1, known: true }),
         )
     };
     let xess = match xess {
-        Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
+        Xess::Presents(most) => Ok(Cap { most: most.min(DLSS_MOST_GENERATED + 1), known: true }),
         Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
