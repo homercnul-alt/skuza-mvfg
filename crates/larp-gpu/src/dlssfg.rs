@@ -1346,6 +1346,9 @@ struct Cadence {
     /// Pictures shown to each of the title's frames, its own included (0: two,
     /// as FSR's 2x; MVFG up to six).
     parts: u32,
+    /// The last frame time as measured, and the shorter of the last two.
+    last: Option<Duration>,
+    shorter: Option<Duration>,
 }
 
 impl Cadence {
@@ -1361,6 +1364,8 @@ impl Cadence {
         }
         let sample = step.max(Duration::from_millis(4));
         self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
+        self.shorter = Some(self.last.map_or(sample, |last| last.min(sample)));
+        self.last = Some(sample);
         Some(step)
     }
 
@@ -1370,9 +1375,30 @@ impl Cadence {
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
         let tolerance = self.margin(interval);
+        // More than one generated picture: a late one still goes before its
+        // real one, which waits for it. Only the spacing to the last holds.
+        if self.parts > 2 {
+            return elapsed >= tolerance;
+        }
         // A real-only recovery breaks the pair. Its next arrival may be a
         // full interval later, so only enforce the lower bound in that case.
         elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
+    }
+
+    /// The time between two pictures when several are generated. Frame times
+    /// that swing would have the next frame arrive before the last pictures
+    /// are out, so they are spread over the shorter of the last two (at a
+    /// steady rate, the frame time itself).
+    fn step(&self, parts: u32) -> Duration {
+        let Some(interval) = self.interval else { return Duration::ZERO };
+        let over = self.shorter.unwrap_or(interval).clamp(interval * 2 / 3, interval);
+        over / parts.max(2)
+    }
+
+    /// When the first of several generated pictures is due, if the last real
+    /// picture went out less than a step ago.
+    fn first_later(&self, now: Instant, step: Duration) -> Option<Instant> {
+        self.kept?.checked_add(step).filter(|at| *at > now)
     }
 
     fn earliest_real(&self) -> Option<Instant> {
@@ -2317,6 +2343,22 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if each > 1 {
+        p.cadence.parts = each + 1;
+        p.each = each;
+        p.step = p.cadence.step(each + 1);
+        // The title's frame came early: its pictures start a step after the
+        // real one before them, shown by the pacer, instead of being let go.
+        if let Some(at) = p.cadence.first_later(Instant::now(), p.step) {
+            p.next = 0;
+            p.waiting = Some(at);
+            OBSERVED.shown(Backend::Fsr, each + 1);
+            drop(presenting);
+            WAITING.notify_one();
+            return true;
+        }
+    }
+    let caught_up = caught_up && each == 1;
     if !p.cadence.permit(Instant::now(), caught_up) {
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
@@ -2328,8 +2370,9 @@ pub(crate) fn present(
     p.cadence.parts = parts;
     p.each = each;
     p.next = 1;
-    p.step = p.cadence.interval.map_or(Duration::ZERO, |interval| interval / parts.max(2));
-    let Some(due) = p.cadence.interval.and_then(|interval| first.due_in(interval, parts)) else {
+    p.step = p.cadence.step(parts);
+    let pace = if each > 1 { p.step * parts } else { p.cadence.interval.unwrap_or_default() };
+    let Some(due) = p.cadence.interval.and_then(|_| first.due_in(pace, parts)) else {
         p.next = p.each;
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
@@ -3224,13 +3267,43 @@ mod tests {
         assert_eq!(first.due_in(interval, 2), Some(t + ms(18)));
         // The real picture went out at 30 ms; the title's next frame at 36 ms
         // is one share later and must not be taken for an early one.
-        let c = Cadence { arrival: Some(t), interval: Some(interval), kept: Some(t + ms(30)), paired: true, parts: 6 };
+        let c = Cadence { arrival: Some(t), interval: Some(interval), kept: Some(t + ms(30)), paired: true, parts: 6, ..Cadence::default() };
         assert!(c.permit(t + ms(36), false));
         assert!(!c.permit(t + ms(32), false));
         // 2x as before: a quarter of the frame.
         let c = Cadence { parts: 0, kept: Some(t + ms(18)), ..c };
         assert!(c.permit(t + ms(36), false));
         assert!(!c.permit(t + ms(24), false));
+    }
+
+    #[test]
+    fn mvfg_keeps_its_pictures_when_frame_times_swing() {
+        use super::{Cadence, Duration, Instant};
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut c = Cadence { parts: 6, ..Cadence::default() };
+        // Steady: the frame time shared evenly.
+        c.arrive(t, true);
+        c.arrive(t + ms(36), true);
+        c.arrive(t + ms(72), true);
+        assert_eq!(c.step(6), ms(6));
+        // A long frame does not stretch the steps past the shorter one.
+        c.arrive(t + ms(132), true);
+        assert_eq!(c.interval, Some(ms(48)));
+        assert_eq!(c.step(6), ms(36) / 6);
+        // Never under two thirds of the average, so the spacing holds.
+        c.arrive(t + ms(142), true);
+        let interval = c.interval.unwrap();
+        assert_eq!(c.step(6), interval * 2 / 3 / 6);
+        assert!(c.step(6) >= c.margin(interval));
+        // An early frame waits a step; a late one starts at once and is shown.
+        c.kept = Some(t);
+        c.paired = true;
+        let step = c.step(6);
+        assert_eq!(c.first_later(t + step / 2, step), Some(t + step));
+        assert_eq!(c.first_later(t + step, step), None);
+        assert!(c.permit(t + step, false));
+        assert!(c.permit(t + interval * 2, false));
     }
 
     #[test]
