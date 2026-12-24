@@ -33,12 +33,19 @@ enum ModEvent {
     LeftToHost { asi: PathBuf, host: PathBuf },
 }
 
+/// The export a mod may have for work it cannot do while Windows loads it:
+/// called once, right after its load, outside the loader lock and before the
+/// title or any swap chain starts.
+#[cfg(windows)]
+const START_EXPORT: &[u8] = b"larp_mod_start\0";
+
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -46,10 +53,17 @@ fn load_library(path: &Path) -> Result<(), u32> {
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
     if handle.is_null() {
         // SAFETY: plain query of this thread's last error.
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(())
+        return Err(unsafe { GetLastError() });
     }
+    // SAFETY: a loaded module and a NUL-terminated export name.
+    let start = unsafe { GetProcAddress(handle, START_EXPORT.as_ptr()) };
+    if !start.is_null() {
+        // SAFETY: the export is documented as `extern "system" fn()`; the module stays loaded.
+        let start: extern "system" fn() = unsafe { std::mem::transmute(start) };
+        start();
+        tracing::info!(path = %path.display(), "mod start export called");
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]

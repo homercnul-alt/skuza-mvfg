@@ -1,3 +1,58 @@
+# skuza-mvfg
+
+A fork of [VODKA by skuza](https://github.com/skuza-oss/vodka), based on **v0.9.2**, that adds the layer's own
+**motion-vector frame generation (MVFG) from 2x to 6x**. MVFG needs neither NVIDIA's nor AMD's frame generation
+runtime, so it runs on any card the layer supports, AMD Radeon RX 6000 included.
+
+**No game files are included**, here or anywhere in this repository. Supply your own copy of the title.
+
+## What this fork changes
+
+Everything else is VODKA v0.9.2 unchanged: the commit "Import skuza-oss/vodka v0.9.2" is its untouched source,
+and the commits after it hold all the changes below.
+
+- **MVFG frame generator** (`crates/larp-gpu/src/mvfg.rs`, `mvfg.hlsl`): generates one to five frames to each of the
+  title's frames from its motion vectors and depth. Choose it in F10 or in `settings.ini`:
+  ```ini
+  frame_generator = mvfg
+  frame_generation = 6x
+  ```
+  The same settings exist as `LARP_FRAME_GENERATOR` and `LARP_FRAME_GENERATION`. Its shaders are compiled once, when
+  frame generation starts.
+- **5x and 6x** choices for frame generation, beside off, 2x, 3x and 4x.
+- **"the world" log line**: logged once, at the first frame of 500 draws or more, after the logos, intro movies and
+  start menus. A launcher can wait for it before starting its tools.
+- **`larp_mod_start` export for mods**: if a mod in `mods\` exports `extern "system" fn larp_mod_start()`, it is
+  called once, right after the mod is loaded, outside the loader lock. Mods without it load as before.
+
+## Tested
+
+On one PC: AMD Radeon RX 6650 XT 8 GB, Windows 11. MVFG at 6x ran for about two minutes
+in the title's world without an error, and the overlay showed 166 FPS for 28 real ones in an indoor scene. A longer
+run of 21 minutes was in the background, where frame generation pauses. The frame generation tests pass. Two tests of the F10 menu fail, because they expect the choices to end at 4x and three
+generators. Not tested on NVIDIA cards or other Radeon cards. Like any frame generation, MVFG adds latency and can show
+artifacts on fast motion and thin details. If 6x is unstable, try 4x.
+
+## Building
+
+Same as VODKA:
+
+```powershell
+cargo build --release -p larp
+```
+
+The executable is `target\release\vodka.exe`. Set it up with the runtimes as described below.
+
+## Credits
+
+- [VODKA](https://github.com/skuza-oss/vodka) by skuza (GPL-3.0), which this fork is based on.
+- MVFG is ported from the frame generator of [larp](https://github.com/gamingwithhomie/larp) (GPL-3.0).
+- This fork is GPL-3.0, like both of them: see [LICENSE](LICENSE).
+
+The rest of this file is VODKA's own README.
+
+---
+
 # VODKA
 
 **[🌐 vodka.build](https://vodka.build/)** · **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**

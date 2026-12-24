@@ -1450,6 +1450,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::world_frame(crate::draw::drawn());
     let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
