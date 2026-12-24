@@ -62,8 +62,8 @@
 //!   input copies are released; the title's presents go the plain way, as
 //!   in a run that never had frame generation;
 //! - DLSS on, off, or from one count to another: Streamline is given the
-//!   new options ([`crate::streamline::dlssg`]); it keeps its resources
-//!   while off;
+//!   new options ([`crate::streamline::dlssg`]). Only temporary pauses,
+//!   re-arms and resizes keep resources while off;
 //! - from one generator to the other: the one before goes off first, then
 //!   the other comes on as above; the generation starts anew.
 //!
@@ -73,6 +73,7 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -90,7 +91,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, IDXGISwapChain3};
 use windows::core::Interface;
 
-use crate::host::{Host, HostList, transition};
+use crate::host::{
+    HITCH_FG_LOCK, HITCH_FG_PRESENT, HITCH_FG_SUBMIT, Host, HostList, time_hitch, transition,
+};
 use crate::object::This;
 
 mod live;
@@ -98,12 +101,8 @@ pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
 pub(crate) use live::OBSERVED;
 use live::Refusal;
 
-/// The most frames generated to one of the title's (a 6x rate, by the
-/// layer's own generator, [`crate::mvfg`]).
-const MOST_GENERATED: u32 = crate::mvfg::MOST;
-
-/// The most frames DLSS generates to one of the title's (a 4x rate).
-const DLSS_MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 4x rate).
+const MOST_GENERATED: u32 = 3;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -135,13 +134,10 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
-    /// The layer's own, from the title's motion vectors ([`crate::mvfg`],
-    /// ported from larp): any card, 2x to 6x.
-    Mvfg,
 }
 
 impl Generator {
-    const BOTH: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg];
+    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
 
     fn index(self) -> usize {
         self as usize
@@ -151,7 +147,6 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
-            Generator::Mvfg => "MVFG",
         }
     }
 }
@@ -160,12 +155,18 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 4 MVFG, 0 the default.
+/// 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+/// Settings are loaded before the gameplay device is created. Only Auto
+/// and DLSS can use Streamline for the initial frame generation request.
+pub(crate) fn dlss_asked_at_start() -> bool {
+    ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, Refusal>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, Refusal>>; 2] = [OnceLock::new(), OnceLock::new()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -173,7 +174,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -232,8 +233,8 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 /// back an offered multiplier. For FSR `offered`.
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
-        Generator::Dlss => offered.max(said).min(DLSS_MOST_GENERATED),
-        Generator::Fsr | Generator::Mvfg => offered,
+        Generator::Dlss => offered.max(said).min(MOST_GENERATED),
+        Generator::Fsr => offered,
     }
 }
 
@@ -243,7 +244,6 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
-        4 => Generator::Mvfg,
         _ => default_generator(),
     }
 }
@@ -278,13 +278,13 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 MVFG; `None`: the default, DLSS
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
 /// where it can generate, else FSR), from any thread at any time; taken at the
 /// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=3)) => n,
             _ => 0,
         },
         Relaxed,
@@ -358,11 +358,7 @@ pub fn status() -> String {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
-        if generator == Generator::Mvfg {
-            format!("MVFG (the layer's own) generates {count} to each frame ({}x).", count + 1)
-        } else {
-            format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
-        }
+        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
     } else {
         format!("{}: taken at the title's next present.", generator.name())
     };
@@ -382,7 +378,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
-fn asked() -> u32 {
+pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
@@ -409,7 +405,7 @@ pub(crate) fn dlss_wanted() -> bool {
 /// Whether FSR frame generation is asked for and can run, also before the
 /// present that starts it.
 pub(crate) fn fsr_wanted() -> bool {
-    matches!(selected(wanted()), Some(Generator::Fsr | Generator::Mvfg))
+    selected(wanted()) == Some(Generator::Fsr)
 }
 
 /// Requested DLSS frames per real frame, limited to what the runtime offers.
@@ -419,7 +415,7 @@ pub(crate) fn dlss_wanted_count() -> u32 {
     }
     match wanted() {
         (Generator::Dlss, count) => count,
-        (Generator::Fsr | Generator::Mvfg, _) => 0,
+        (Generator::Fsr, _) => 0,
     }
 }
 
@@ -434,9 +430,25 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+// GENERATED_EACH is the configured count, published before creation can
+// fail. Publish headroom only after FSR generation or a healthy DLSS-G status.
+static RESERVED_EACH: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn reserved_generated_each() -> u32 {
+    RESERVED_EACH.load(Relaxed)
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+}
+
+/// Whether a layer-managed generator (DLSS or FSR) is currently running or
+/// actually available to run (including across temporary pauses). Blocked or
+/// restart-pending requests, or requests while the layer upscaler is off,
+/// return `false` so native pacing stays eligible.
+pub(crate) fn generator_effective() -> bool {
+    running().is_some() || (wanted().1 != 0 && crate::dlss::on())
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -464,6 +476,46 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// What a dispatch of the title's reads besides its description, taken as the
+/// title makes the call, for one that is recorded later on another thread
+/// (`crate::list::defer_rr_evaluate`).
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
+}
+
+thread_local! {
+    static TITLE_FRAME_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self { camera: title_camera(), consumed: consumed_input() }
+    }
+
+    /// Runs `run` with these in place of what the title has now.
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        let before = TITLE_FRAME_INPUTS.replace(Some(self));
+        let result = run();
+        TITLE_FRAME_INPUTS.set(before);
+        result
+    }
+}
+
+/// The title's camera, on the thread that records its upscaler dispatch: the source selects a
+/// viewport using TLS.
+pub(crate) fn title_camera() -> Option<Camera> {
+    match TITLE_FRAME_INPUTS.get() {
+        Some(inputs) => inputs.camera,
+        None => CAMERA_SOURCE.get().and_then(|read| read()),
+    }
+}
+
+fn consumed_input() -> crate::framewarp::ConsumedInput {
+    TITLE_FRAME_INPUTS.get().map_or_else(crate::framewarp::snapshot_consumed, |inputs| inputs.consumed)
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: Streamline, set up when the host device was made, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -475,7 +527,6 @@ pub fn prepare() -> Vec<String> {
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
-                Generator::Mvfg => available_mvfg(),
             })
             .clone();
         let name = generator.name();
@@ -484,7 +535,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg => String::new(),
+                    Generator::Dlss => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -517,20 +568,10 @@ fn available_dlss() -> Result<u32, Refusal> {
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(DLSS_MOST_GENERATED);
+        return Ok(MOST_GENERATED);
     }
     // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, DLSS_MOST_GENERATED)))
-}
-
-/// The most frames the layer's own generator makes to one of the title's:
-/// it needs only the frame's inputs, which come with the title's upscaler
-/// dispatch, and no vendor's runtime.
-fn available_mvfg() -> Result<u32, Refusal> {
-    if CAMERA_SOURCE.get().is_none() {
-        return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
-    }
-    Ok(crate::mvfg::MOST)
+    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -609,6 +650,12 @@ struct Inputs {
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
+pub(crate) fn input_counts() -> Option<[usize; 2]> {
+    let pool = COPIES.try_lock().ok()?;
+    let idle = pool.iter().filter(|pair| Arc::strong_count(pair) == 1).count();
+    Some([idle, pool.len() - idle])
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
     Reuse(usize),
@@ -672,7 +719,7 @@ fn carry_reset<T>(
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static GENERATED_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU64 = AtomicU64::new(0);
@@ -682,7 +729,7 @@ static UNDELIVERED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -761,7 +808,9 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         "frame generation: copies of the frame's depth and motion vectors made"
     );
     if let Some(index) = replace {
-        pool[index] = made.clone();
+        let old = std::mem::replace(&mut pool[index], made.clone());
+        drop(pool);
+        drop(old);
     } else {
         pool.push(made.clone());
     }
@@ -874,8 +923,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
+        camera: title_camera(),
+        consumed: consumed_input(),
         serial,
         nr_epoch,
     };
@@ -895,7 +944,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
-    let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
+    let warp = crate::framewarp::active().then(|| (None, consumed_input()));
     pending_input(epoch, title_list, None, warp);
 }
 
@@ -1136,7 +1185,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
     out
 }
 
-fn single(m: &M4) -> [[f32; 4]; 4] {
+pub(crate) fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
@@ -1162,6 +1211,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::validated(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    pub(crate) fn validated(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1184,9 +1237,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1205,7 +1258,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1263,8 +1316,6 @@ struct Pictures {
 /// changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
-    /// The generator it is made by.
-    generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
@@ -1272,15 +1323,10 @@ struct Made {
     flags: u32,
 }
 
-/// FSR's context (AMD's runtime's) or MVFG's, and what it was made for.
+/// FSR's context, AMD's runtime's, and what it was made for.
 struct Feature {
-    of: Of,
+    context: crate::fsrfg::Context,
     made_for: Made,
-}
-
-enum Of {
-    Fsr(crate::fsrfg::Context),
-    Mvfg(crate::mvfg::Context),
 }
 
 /// One of our pictures to show.
@@ -1304,6 +1350,12 @@ fn next_signal(sent: u64) -> Option<u64> {
 
 fn retire_completed<T>(holds: &mut Vec<(u64, T)>, finished: Finished) {
     holds.retain(|(target, _)| *target > finished.0);
+}
+
+// An inactive presenter can still have tag lists in flight. Take the
+// whole pool after the last submission so the caller can drop it unlocked.
+fn take_stopped_lists<T>(finished: Finished, sent: u64, lists: &mut Vec<T>) -> Option<Vec<T>> {
+    (finished.0 >= sent).then(|| std::mem::take(lists))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1342,13 +1394,9 @@ struct Cadence {
     arrival: Option<Instant>,
     interval: Option<Duration>,
     kept: Option<Instant>,
+    // Keep the scheduled time separate from the actual entry (wake jitter).
+    kept_due: Option<Instant>,
     paired: bool,
-    /// Pictures shown to each of the title's frames, its own included (0: two,
-    /// as FSR's 2x; MVFG up to six).
-    parts: u32,
-    /// The last frame time as measured, and the shorter of the last two.
-    last: Option<Duration>,
-    shorter: Option<Duration>,
 }
 
 impl Cadence {
@@ -1364,8 +1412,6 @@ impl Cadence {
         }
         let sample = step.max(Duration::from_millis(4));
         self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
-        self.shorter = Some(self.last.map_or(sample, |last| last.min(sample)));
-        self.last = Some(sample);
         Some(step)
     }
 
@@ -1374,41 +1420,14 @@ impl Cadence {
         if caught_up { return false; }
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
-        let tolerance = self.margin(interval);
-        // More than one generated picture: a late one still goes before its
-        // real one, which waits for it. Only the spacing to the last holds.
-        if self.parts > 2 {
-            return elapsed >= tolerance;
-        }
+        let tolerance = interval / 4;
         // A real-only recovery breaks the pair. Its next arrival may be a
         // full interval later, so only enforce the lower bound in that case.
         elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
     }
 
-    /// The time between two pictures when several are generated. Frame times
-    /// that swing would have the next frame arrive before the last pictures
-    /// are out, so they are spread over the shorter of the last two (at a
-    /// steady rate, the frame time itself).
-    fn step(&self, parts: u32) -> Duration {
-        let Some(interval) = self.interval else { return Duration::ZERO };
-        let over = self.shorter.unwrap_or(interval).clamp(interval * 2 / 3, interval);
-        over / parts.max(2)
-    }
-
-    /// When the first of several generated pictures is due, if the last real
-    /// picture went out less than a step ago.
-    fn first_later(&self, now: Instant, step: Duration) -> Option<Instant> {
-        self.kept?.checked_add(step).filter(|at| *at > now)
-    }
-
     fn earliest_real(&self) -> Option<Instant> {
-        let interval = self.interval?;
-        self.kept?.checked_add(self.margin(interval))
-    }
-
-    /// Half of one picture's share of the title's frame: a quarter of it at 2x.
-    fn margin(&self, interval: Duration) -> Duration {
-        interval / (2 * self.parts.max(2))
+        self.kept?.checked_add(self.interval? / 4)
     }
 }
 
@@ -1419,21 +1438,26 @@ enum Show {
 }
 
 impl Show {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn due(self, interval: Duration) -> Option<Instant> {
+    fn due(self, interval: Duration, previous: Option<Instant>) -> Option<Instant> {
         match self {
-            Self::Called { entered, hr: 0, .. } => entered.checked_add(interval / 2),
+            Self::Called { entered, hr: 0, .. } => Some(cadence_due(previous, entered, interval / 2)),
             _ => None,
         }
     }
+}
 
-    /// When the next picture is due: `parts` share the title's frame.
-    fn due_in(self, interval: Duration, parts: u32) -> Option<Instant> {
-        match self {
-            Self::Called { entered, hr: 0, .. } => entered.checked_add(interval / parts.max(2)),
-            _ => None,
-        }
-    }
+// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+// The generated picture goes straight to Present here, so advance the previous
+// kept deadline by two steps. Recover lag gradually, with a 3/4-step floor
+// after actual entry and a half-step limit on debt carried into the next pair.
+fn cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) -> Instant {
+    let ideal = entered + step;
+    let Some(previous) = previous else { return ideal };
+    let next = previous + step;
+    let lagging = next.saturating_duration_since(entered) > step / 2;
+    let paced = next + if lagging { step * 7 / 8 } else { step };
+    let floor = step * 3 / 4;
+    paced.clamp(entered + floor, ideal + step / 2)
 }
 
 fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
@@ -1468,11 +1492,6 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// FSR 2x queues exactly one real picture per successful generated call.
     waiting: Option<Instant>,
-    /// MVFG: the generated pictures of this frame still to show before the
-    /// real one (`next` of `each`), `step` apart.
-    next: u32,
-    each: u32,
-    step: Duration,
     cadence: Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -1511,9 +1530,6 @@ impl Presenting {
             stretched: None,
             retiring: Vec::new(),
             waiting: None,
-            next: 0,
-            each: 0,
-            step: Duration::ZERO,
             cadence: Cadence::default(),
             earlier: None,
             anew: true,
@@ -1527,7 +1543,7 @@ impl Presenting {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    fn reap(&mut self) -> u64 {
+    fn reap(&mut self) -> Finished {
         let value = self.observe();
         let Some(done) = completion(value) else {
             crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
@@ -1544,7 +1560,7 @@ impl Presenting {
                 self.warp_field = None;
             }
         }
-        done.0
+        done
     }
 
     fn release_images(&mut self) {
@@ -1556,6 +1572,7 @@ impl Presenting {
     fn resize_ready(&mut self, done: Finished) {
         retire_completed(&mut self.retiring, done);
         if self.waiting.take().is_some() {
+            wake_pacer();
             CANCELED.fetch_add(1, Relaxed);
         }
         self.reset_cadence();
@@ -1579,7 +1596,7 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
-        let finished = self.reap();
+        let finished = self.reap().0;
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1628,7 +1645,10 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        let submitted = time_hitch(HITCH_FG_SUBMIT, || {
+            host.run_own(&own.list, &self.fence, next)
+        });
+        if let Err(error) = submitted {
             crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1680,10 +1700,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), crate::planes::Layer::Scene);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, crate::planes::Layer::Overlay);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1703,11 +1723,19 @@ impl Presenting {
         let (sync_interval, flags) = crate::host::present_params();
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
+        // fg_present_ms includes the wait for present_lock as well as Present.
         let entered = Instant::now();
-        // SAFETY: the submitted list fills the current buffer of this swap chain.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        let hr = {
+            let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the submitted list fills the current buffer of this swap chain.
+            unsafe { self.swap_chain.Present(sync_interval, flags) }
+        };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
+        crate::host::note_hitch_us(
+            HITCH_FG_PRESENT,
+            returned.duration_since(entered).as_micros() as u64,
+        );
         crate::host::presented(hr);
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
@@ -1753,7 +1781,7 @@ impl Presenting {
                 self.cadence.paired = paired && hr == 0;
                 self.kept_failures = if hr < 0 { self.kept_failures.saturating_add(1) } else { 0 };
                 if self.kept_failures >= FAILURES_TO_GIVE_UP {
-                    give_up(self.owner, format_args!("repeated real Present failures ({hr})"));
+                    give_up(Generator::Fsr, format_args!("repeated real Present failures ({hr})"));
                 }
                 if hr != 0 {
                     self.cut();
@@ -1766,7 +1794,7 @@ impl Presenting {
                 self.cut();
                 if paired {
                     UNDELIVERED.fetch_add(1, Relaxed);
-                    give_up(self.owner, format_args!("kept picture undelivered after retry"));
+                    give_up(Generator::Fsr, format_args!("kept picture undelivered after retry"));
                 }
                 false
             }
@@ -1778,8 +1806,7 @@ impl Presenting {
         let Some(due) = self.waiting else { return false };
         self.reap();
         self.waiting = None;
-        // The title's next frame is here: what is left of this one's is let go.
-        self.next = self.each;
+        wake_pacer();
         wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
         tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
@@ -1841,30 +1868,6 @@ fn make_feature(made: Made) -> Option<Feature> {
         }
     };
     memory("right before the frame generation feature is made");
-    if made.generator == Generator::Mvfg {
-        let context = crate::mvfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render);
-        memory("right after the frame generation feature is made");
-        return match context {
-            Ok(context) => {
-                FEATURES.fetch_add(1, Relaxed);
-                tracing::info!(
-                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                    render = format_args!("{}x{}", render[0], render[1]),
-                    generated_each = generated_each(),
-                    "MVFG frame generation: context made"
-                );
-                Some(Feature { of: Of::Mvfg(context), made_for: made })
-            }
-            Err(why) => {
-                tracing::error!(
-                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                    render = format_args!("{}x{}", render[0], render[1]),
-                    "MVFG frame generation: {why}; the title's frames are presented as they are"
-                );
-                None
-            }
-        };
-    }
     let context = crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags);
     memory("right after the frame generation feature is made");
     let context = match context {
@@ -1889,7 +1892,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );
-    Some(Feature { of: Of::Fsr(context), made_for: made })
+    Some(Feature { context, made_for: made })
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1900,6 +1903,9 @@ pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 /// off: what failed would fail again.
 fn give_up(generator: Generator, why: std::fmt::Arguments) {
     if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
+        if running() == Some(generator) {
+            RESERVED_EACH.store(0, Relaxed);
+        }
         let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
             "the other generator takes over where it can"
         } else {
@@ -1966,7 +1972,7 @@ fn clean_idle_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+    if presenting.as_mut().is_some_and(|p| p.reap().0 >= p.sent) {
         *presenting = None;
     }
 }
@@ -2009,6 +2015,7 @@ fn switch(
             // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
         }
+        RESERVED_EACH.store(0, Relaxed);
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         OBSERVED.clear();
@@ -2022,7 +2029,7 @@ fn switch(
             p.failures = 0;
         }
         None => {
-            let Some(made) = Presenting::new(generator, host, swap_chain, window) else {
+            let Some(made) = Presenting::new(Generator::Fsr, host, swap_chain, window) else {
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
@@ -2081,22 +2088,26 @@ pub(crate) fn present(
     // Resolve the old owner before starting another. Both inactive sides
     // keep draining even on the selected generator's zero-count route.
     if next != Some(Generator::Dlss) && running() == Some(Generator::Dlss) {
-        streamline_off();
+        streamline_off(next);
     }
-    // FSR and MVFG share the layer's own presenter.
-    if !matches!(next, Some(Generator::Fsr | Generator::Mvfg)) {
-        let mut fsr = held(&PRESENTING);
-        if let Some(own @ (Generator::Fsr | Generator::Mvfg)) = running() {
-            switch(&mut fsr, host, swap_chain, (window, format), (own, 0));
+    if next != Some(Generator::Fsr) {
+        let mut fsr = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
+        if running() == Some(Generator::Fsr) {
+            switch(&mut fsr, host, swap_chain, (window, format), (Generator::Fsr, 0));
         }
         drop_finished(&mut fsr);
     }
-    if next != Some(Generator::Dlss)
-        && let Some(side) = held(&SL_SIDE).as_mut()
-        && (!side.retiring.is_empty() || side.pictures.is_some() || side.stretched.is_some() || side.warp_field.is_some())
-        && side.reap() >= side.sent
-    {
-        side.release_images();
+    if next != Some(Generator::Dlss) {
+        let mut dlss = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
+        if let Some(side) = dlss.as_mut()
+            && (!side.lists.is_empty() || !side.retiring.is_empty() || side.pictures.is_some()
+                || side.stretched.is_some() || side.warp_field.is_some())
+            && let Some(lists) = take_stopped_lists(side.reap(), side.sent, &mut side.lists)
+        {
+            side.release_images();
+            drop(dlss);
+            drop(lists);
+        }
     }
     if next.is_none() {
         clean_idle_inputs();
@@ -2105,7 +2116,7 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
@@ -2122,7 +2133,7 @@ pub(crate) fn present(
     if !caught_up {
         p.reap();
     }
-    if GAVE_UP[generator.index()].get().is_some() {
+    if GAVE_UP[Generator::Fsr.index()].get().is_some() {
         return false;
     }
     if p.swap_chain != *swap_chain {
@@ -2185,18 +2196,12 @@ pub(crate) fn present(
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
-        generator,
         picture,
-        // MVFG works at the motion vectors' size, FSR at the render size.
-        render: if generator == Generator::Mvfg { inputs.vectors_size } else { inputs.render },
-        flags: match generator {
-            Generator::Fsr => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
-            }
-            Generator::Dlss | Generator::Mvfg => 0,
-        },
+        render: inputs.render,
+        flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
     };
     if p.refused == Some(wanted) {
+        RESERVED_EACH.store(0, Relaxed);
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
@@ -2247,8 +2252,6 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
-                match &feature.of {
-                Of::Fsr(context) => {
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
@@ -2270,25 +2273,7 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
-                failure = context.generate(list, &frame).err();
-                }
-                Of::Mvfg(context) => {
-                    let frame = crate::mvfg::Frame {
-                        depth: &inputs.copies.depth,
-                        vectors: &inputs.copies.vectors,
-                        picture: &pictures.kept,
-                        outputs: &pictures.generated,
-                        size,
-                        format,
-                        render: inputs.vectors_size,
-                        vectors_scale: inputs.vectors_scale,
-                        planes: inputs.planes,
-                        depth_inverted: inputs.depth_inverted,
-                        reset,
-                    };
-                    failure = context.generate(list, &frame).err();
-                }
-                }
+                failure = feature.context.generate(list, &frame).err();
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2321,9 +2306,10 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
+        RESERVED_EACH.store(0, Relaxed);
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+            static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2338,42 +2324,20 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
     }
+    RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    if each > 1 {
-        p.cadence.parts = each + 1;
-        p.each = each;
-        p.step = p.cadence.step(each + 1);
-        // The title's frame came early: its pictures start a step after the
-        // real one before them, shown by the pacer, instead of being let go.
-        if let Some(at) = p.cadence.first_later(Instant::now(), p.step) {
-            p.next = 0;
-            p.waiting = Some(at);
-            OBSERVED.shown(Backend::Fsr, each + 1);
-            drop(presenting);
-            WAITING.notify_one();
-            return true;
-        }
-    }
-    let caught_up = caught_up && each == 1;
+    debug_assert_eq!(each, 1);
     if !p.cadence.permit(Instant::now(), caught_up) {
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
     let first = p.show(host, Shown::Generated(0), true);
-    // FSR: the real picture half a frame later. MVFG: its other generated
-    // pictures, then the real one, at even steps of the title's frame time.
-    let parts = each + 1;
-    p.cadence.parts = parts;
-    p.each = each;
-    p.next = 1;
-    p.step = p.cadence.step(parts);
-    let pace = if each > 1 { p.step * parts } else { p.cadence.interval.unwrap_or_default() };
-    let Some(due) = p.cadence.interval.and_then(|_| first.due_in(pace, parts)) else {
-        p.next = p.each;
+    let previous = p.cadence.kept_due.filter(|_| p.cadence.paired);
+    let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval, previous)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
         return match first {
@@ -2388,6 +2352,7 @@ pub(crate) fn present(
     if let Show::Called { returned, .. } = first {
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
     }
+    p.cadence.kept_due = Some(due);
     p.waiting = Some(due);
     // Before the pacer can take the kept picture and find its present failed.
     OBSERVED.shown(Backend::Fsr, each + 1);
@@ -2401,7 +2366,29 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+static SL_EARLIER: Mutex<Option<SlHistory>> = Mutex::new(None);
+
+struct SlHistory {
+    view: View,
+    formats: crate::streamline::DlssgFormats,
+    at: Instant,
+    usual: Option<Duration>,
+}
+
+// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+// Either limit can break continuity. Reseed after a hitch so a sustained
+// frame-rate change cannot keep tripping the old relative threshold.
+fn history_gap(usual: &mut Option<Duration>, interval: Duration) -> bool {
+    if interval > Duration::from_millis(100) || usual.is_some_and(|step| interval > step * 3) {
+        *usual = None;
+        return true;
+    }
+    if !interval.is_zero() {
+        *usual = Some(usual.map_or(interval, |step| (step * 7 + interval) / 8));
+    }
+    false
+}
+
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 // The presentation thread keeps the last eight valid Streamline counts, one
@@ -2421,21 +2408,33 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+// A reset can discard the preceding present without invalidating the
+// enabled feature. Only the SDK status determines its reserve.
+fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
+    if matches!(state, Some((0, _, _))) { active } else { 0 }
+}
+
 /// Takes in `state`, what Streamline says of the preceding present, with
 /// `active` frames asked for to each of the title's. Only a `continuous`
 /// reading that shows generated frames counts as generating.
 fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+    RESERVED_EACH.store(streamline_reserve(active, state), Relaxed);
     let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
     SL_PRESENTS.store(history, Relaxed);
     let presented = (history & 0xff) as u32;
     OBSERVED.shown(Backend::Dlss, presented.min(active + 1));
 }
 
-/// Streamline shows no generated frames from here: off, paused, failed,
-/// set anew or resized.
-fn forget_streamline() {
+/// A pause invalidates the observed rate, but Streamline retains its resources.
+/// Keep the last healthy reserve for the first frame back from a menu.
+fn pause_streamline() {
     SL_PRESENTS.store(0, Relaxed);
     OBSERVED.clear();
+}
+
+fn forget_streamline() {
+    RESERVED_EACH.store(0, Relaxed);
+    pause_streamline();
 }
 
 /// Counts are generated frames. Streamline's observations include the real
@@ -2459,9 +2458,15 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     said
 }
 
-/// Streamline's frame generation off, its resources kept.
-fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+/// A paused frame keeps DLSS-G selected. Switching generators or disabling
+/// generation ends its ownership, even if the last frame was paused.
+fn retain_when_off(next: Option<Generator>) -> bool {
+    next == Some(Generator::Dlss)
+}
+
+/// Leave DLSS-G and ask Streamline to release its resources.
+fn streamline_off(next: Option<Generator>) {
+    crate::streamline::dlssg(None, 1, retain_when_off(next));
     forget_streamline();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2523,7 +2528,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2537,7 +2542,9 @@ fn streamline_frame(
     debug_assert_ne!(count, 0);
     let changed = count != SL_EACH.load(Relaxed);
     if changed {
-        forget_streamline();
+        // A multiplier change can land while paused. Keep the last healthy
+        // reserve until the SDK reports the new count or generation stops.
+        pause_streamline();
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
@@ -2551,21 +2558,25 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = take_submitted();
     let frame = crate::reflex::presenting_frame();
-    let mut earlier = held(&SL_EARLIER);
-    let mut side = held(&SL_SIDE);
+    let mut earlier = time_hitch(HITCH_FG_LOCK, || held(&SL_EARLIER));
+    let mut side = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
     if let Some(p) = side.as_mut() {
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    let off = |earlier: &mut Option<SlHistory>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
-        forget_streamline();
+        pause_streamline();
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
         false
+    };
+    let failed = |earlier: &mut Option<SlHistory>, reason| {
+        RESERVED_EACH.store(0, Relaxed);
+        off(earlier, &FAILED[Generator::Dlss.index()], reason)
     };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
@@ -2581,7 +2592,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "no_reflex");
+        return failed(&mut earlier, "no_reflex");
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
@@ -2599,7 +2610,20 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset);
+    // Both the copied and stretched HUD-less pictures use the swap-chain
+    // format. The copy descriptions are ordered depth, then motion vectors.
+    let [depth, vectors] = &inputs.copies.made_for;
+    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let at = Instant::now();
+    let mut usual = None;
+    let previous = earlier.as_ref().filter(|old| {
+        if old.formats != formats || inputs.reset {
+            return false;
+        }
+        usual = old.usual;
+        !history_gap(&mut usual, at.saturating_duration_since(old.at))
+    });
+    let reset = view.set_history(&mut constants, previous.map(|old| &old.view), inputs.reset);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2621,12 +2645,12 @@ fn streamline_frame(
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
+        return failed(&mut earlier, "set_constants");
     }
     if side.is_none() {
         *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
+    let Some(p) = side.as_mut() else { return failed(&mut earlier, "presenting_new") };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -2637,13 +2661,16 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    let has_ui_plane = !over.is_empty();
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
-    let path = crate::framewarp::generation_path(p.field_refused);
+    let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
     if crate::framewarp::active() {
         // Say why no warp is recorded under DLSS-G; a recorded one says its own.
         use crate::framewarp::{WarpState, note};
-        if hudless.is_some() && stretch {
+        if !has_ui_plane {
+            note(WarpState::NoUiPlane);
+        } else if hudless.is_some() && stretch {
             note(WarpState::Stretched);
         } else if path.is_none() {
             note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
@@ -2663,7 +2690,7 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, crate::planes::Layer::Scene);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
@@ -2690,16 +2717,8 @@ fn streamline_frame(
                     // After the first warp explicitly write a zero field on
                     // still frames. Never recycle the preceding rotation.
                     if path == Some(crate::framewarp::WarpPath::RotationField) && (target.is_some() || field.is_some()) {
-                        // Keep the old identity alive across replacement so its
-                        // address cannot be recycled by the new allocation.
-                        let old = field.as_ref().map(|f| f.texture.clone());
                         match crate::framewarp::field::Field::ensure(&mut field, &host.device, window) {
                             Ok(()) => {
-                                crate::framewarp::tag_new(old.as_ref(), field.as_ref().map(|f| &f.texture), |texture| {
-                                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                                    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, texture);
-                                });
-                                drop(old);
                                 field_recorded = field.as_ref().is_some_and(|f| {
                                     f.record(list, &view, &target.unwrap_or(view), constants.mvec_scale)
                                 });
@@ -2774,7 +2793,7 @@ fn streamline_frame(
     }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+        return failed(&mut earlier, "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
@@ -2782,12 +2801,14 @@ fn streamline_frame(
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested, grace| {
-        forget_streamline();
+        pause_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
         if let Some(actual) = result {
             SL_EACH.store(actual, Relaxed);
             GENERATED_EACH.store(actual, Relaxed);
+        } else {
+            RESERVED_EACH.store(0, Relaxed);
         }
         // Only allow estimated presentations after a successful off call.
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
@@ -2811,8 +2832,8 @@ fn streamline_frame(
         );
         rearmed
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
-            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+        let Some(active) = crate::streamline::dlssg(Some(formats), count, true) else {
+            return failed(&mut earlier, "dlssg_on_failed");
         };
         active
     };
@@ -2822,7 +2843,7 @@ fn streamline_frame(
         GENERATED_EACH.store(active_count, Relaxed);
     }
     let continuous = continuous && focused && !changed && active_count == count;
-    *earlier = Some(view);
+    *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
@@ -2838,16 +2859,20 @@ fn streamline_frame(
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
+        // frames when DLSS-G has genuinely stopped (#157) or when the preceding
+        // swap-chain Present was not accepted (e.g. DXGI_STATUS_OCCLUDED).
         let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        let extra = if presented >= 2 {
+        if presented >= 2 {
             REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
-        } else {
-            0
-        };
+        }
+        let extra = shown_extra(
+            crate::host::last_present_accepted(),
+            status,
+            presented,
+            focused,
+            grace,
+            active_count,
+        );
         crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
@@ -2971,55 +2996,140 @@ pub(crate) fn before_resize() {
     }
     *held(&SL_WARPED) = None;
     *held(&SL_EARLIER) = None;
-    // Every generator's, XeSS included: none has shown a frame at this size.
-    forget_streamline();
+    // Clear observed rates for all generators, including XeSS, while keeping
+    // the last healthy reserve across the resize.
+    pause_streamline();
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
     }
 }
 
+const DEFAULT_FG_SPIN_US: u64 = 750;
+const MAX_FG_SPIN_US: u64 = 3000;
+
+fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+}
+
+fn fg_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("LARP_FG_SPIN_US").ok();
+        let us = parse_fg_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(spin_us = us, "frame generation pacer: spin tail configured (LARP_FG_SPIN_US)");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+// The single process-lifetime worker parks on WAITING while idle. A title
+// catch-up or resize can also invalidate a timed wait while it is unlocked.
+static PACER_TIMER: OnceLock<Option<PacerTimer>> = OnceLock::new();
+
+fn wake_pacer() {
+    if let Some(Some(timer)) = PACER_TIMER.get() {
+        timer.wake();
+    }
+    WAITING.notify_one();
+}
+
+struct PacerTimer {
+    timer: OwnedHandle,
+    wake: OwnedHandle,
+}
+
+impl PacerTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: unnamed auto-reset objects, each fresh handle owned once.
+        unsafe {
+            let raw = CreateWaitableTimerExW(
+                std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            );
+            if raw.is_null() { return None; }
+            let timer = OwnedHandle::from_raw_handle(raw);
+            let raw = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if raw.is_null() { return None; }
+            Some(Self { timer, wake: OwnedHandle::from_raw_handle(raw) })
+        }
+    }
+
+    fn wake(&self) {
+        // SAFETY: the owned event stays live for the call. Auto-reset also
+        // covers a wake between dropping PRESENTING and entering the wait.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake.as_raw_handle()) };
+    }
+
+    // Return to the locked predicate on either signal. On failure fall back
+    // to the condition variable, including a guard against a stalled timer.
+    fn wait_until(&self, at: Instant) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        let handles = [self.timer.as_raw_handle(), self.wake.as_raw_handle()];
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() { return true; }
+        let ticks = -(left.as_nanos().div_ceil(100) as i64);
+        let timeout = left.as_millis() as u32 + 50;
+        // SAFETY: deadlines are bounded by the 100 ms cadence cutoff. Both
+        // handles outlive the synchronous wait and only the pacer arms it.
+        unsafe {
+            if SetWaitableTimer(handles[0], &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout);
+            result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1
+        }
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
+    // SAFETY: only adjust this worker's priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let mut timer = PACER_TIMER.get_or_init(PacerTimer::new).as_ref();
+    let spin = fg_spin_margin();
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting);
-        presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
-                    tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
-                    guard
-                } else {
-                    if let Some(p) = presenting.as_mut()
-                        && p.waiting.is_some()
-                    {
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.reap();
-                        p.waiting = None;
-                        if p.next < p.each {
-                            // MVFG: the next generated picture, then the next one a step later.
-                            let i = p.next;
-                            p.next += 1;
-                            match p.show(host, Shown::Generated(i as usize), false) {
-                                Show::Called { hr: 0, .. } => p.waiting = at.checked_add(p.step),
-                                _ => {
-                                    p.next = p.each;
-                                    p.kept(host, true);
-                                }
-                            }
-                        } else {
-                            tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
-                            p.kept(host, true);
-                        }
-                    }
-                    presenting
-                }
-            }
+        let Some(at) = presenting.as_ref().and_then(|p| p.waiting) else {
+            presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            continue;
         };
+        let now = Instant::now();
+        if now < at {
+            let sleep = (at - now).saturating_sub(spin);
+            if sleep.is_zero() {
+                // Instant uses QPC on Windows. Never spin with the owner lock.
+                drop(presenting);
+                while Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+            } else if let Some(clock) = timer {
+                drop(presenting);
+                if !clock.wait_until(now + sleep) {
+                    timer = None;
+                }
+            } else {
+                presenting = WAITING.wait_timeout(presenting, sleep).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+            presenting = held(&PRESENTING);
+            continue;
+        }
+        if let Some(p) = presenting.as_mut() {
+            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+            p.reap();
+            p.waiting = None;
+            tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
+            p.kept(host, true);
+        }
     }
 }
 
@@ -3061,7 +3171,7 @@ pub(crate) fn report(frames: f64) {
             _ => "off".to_owned(),
         },
         per_second(take(&GENERATED[dlss])),
-        per_second(take(&GENERATED[fsr]) + take(&GENERATED[Generator::Mvfg.index()])),
+        per_second(take(&GENERATED[fsr])),
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
@@ -3081,7 +3191,31 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_pausing_dlss_keeps_streamline_resources() {
+        use super::{Generator, retain_when_off};
+        assert!(retain_when_off(Some(Generator::Dlss)));
+        assert!(!retain_when_off(Some(Generator::Fsr)));
+        assert!(!retain_when_off(None));
+    }
+
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn stopped_dlss_lists_wait_for_the_last_signal() {
+        use super::{completion, take_stopped_lists};
+        let mut lists = vec![Arc::new(1), Arc::new(2)];
+        let refs = [Arc::downgrade(&lists[0]), Arc::downgrade(&lists[1])];
+        for value in [0, 1, u64::MAX] {
+            assert!(completion(value).and_then(|done| take_stopped_lists(done, 2, &mut lists)).is_none());
+            assert_eq!(lists.len(), 2);
+        }
+        let detached = take_stopped_lists(completion(2).unwrap(), 2, &mut lists).unwrap();
+        assert!(lists.is_empty());
+        assert!(refs.iter().all(|r| r.upgrade().is_some()));
+        drop(detached);
+        assert!(refs.iter().all(|r| r.upgrade().is_none()));
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {
@@ -3206,6 +3340,68 @@ mod tests {
     }
 
     #[test]
+    fn cadence_due_tracks_phase_without_accumulating_wake_jitter() {
+        use super::{Duration, Instant, cadence_due};
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let step = ms(8);
+        assert_eq!(cadence_due(None, t, step), t + step);
+        let previous = Some(t + step);
+        // A millisecond of jitter in either direction leaves the deadline alone.
+        for entry in [15, 16, 17] {
+            assert_eq!(cadence_due(previous, t + ms(entry), step), t + ms(24));
+        }
+        // A late generated flip leaves at least 3/4 step for the kept one.
+        assert_eq!(cadence_due(previous, t + ms(20), step), t + ms(26));
+        // At half a step behind keep the full step, then catch up by 1/8.
+        assert_eq!(cadence_due(previous, t + ms(12), step), t + ms(24));
+        assert_eq!(cadence_due(previous, t + Duration::from_micros(11_500), step), t + ms(23));
+        assert_eq!(cadence_due(previous, t + ms(8), step), t + ms(20));
+    }
+
+    #[test]
+    fn pacer_timer_waits_and_consumes_one_wake_even_before_arming() {
+        use super::{Duration, Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        timer.wake();
+        let distant = Instant::now() + Duration::from_secs(5);
+        assert!(timer.wait_until(distant));
+        assert!(Instant::now() < distant);
+        let due = Instant::now() + Duration::from_millis(5);
+        assert!(timer.wait_until(due));
+        assert!(Instant::now() >= due);
+    }
+
+    #[test]
+    fn pacer_timer_shutdown_interrupts_outstanding_wait() {
+        use super::{Duration, Instant, PacerTimer};
+        let Some(timer) = PacerTimer::new() else { return };
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let timer = &timer;
+            let worker = scope.spawn(move || {
+                let due = Instant::now() + Duration::from_secs(5);
+                ready.send(()).unwrap();
+                assert!(timer.wait_until(due));
+                assert!(Instant::now() < due);
+            });
+            start.recv().unwrap();
+            timer.wake();
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn pacer_spin_is_bounded_and_can_be_disabled() {
+        use super::parse_fg_spin_us;
+        assert_eq!(parse_fg_spin_us(None), 750);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 750);
+        assert_eq!(parse_fg_spin_us(Some("0")), 0);
+        assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
+        assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
+    }
+
+    #[test]
     fn pair_deadline_is_relative_to_actual_entry_even_when_present_blocks() {
         use super::{Cadence, Duration, Instant, Show};
         let us = Duration::from_micros;
@@ -3220,7 +3416,7 @@ mod tests {
                 assert!(cadence.permit(entry, false));
                 for block in [0, period / 2, period / 2 + 2000] {
                     let show = Show::Called { entered: entry, returned: entry + us(block), hr: 0 };
-                    let due = show.due(us(period)).unwrap();
+                    let due = show.due(us(period), None).unwrap();
                     assert_eq!(due - entry, us(period / 2));
                     if period == 16668 && prep == 9000 { assert_eq!(due - (t + us(period)), us(17334)); }
                     assert_eq!(due.saturating_duration_since(entry + us(block)), us((period / 2).saturating_sub(block)));
@@ -3256,57 +3452,6 @@ mod tests {
     }
 
     #[test]
-    fn mvfg_pictures_share_the_frame_and_the_next_real_one_is_permitted() {
-        use super::{Cadence, Duration, Instant, Show};
-        let t = Instant::now();
-        let ms = Duration::from_millis;
-        let interval = ms(36);
-        // 6x: five generated pictures and the real one, 6 ms apart.
-        let first = Show::Called { entered: t, returned: t, hr: 0 };
-        assert_eq!(first.due_in(interval, 6), Some(t + ms(6)));
-        assert_eq!(first.due_in(interval, 2), Some(t + ms(18)));
-        // The real picture went out at 30 ms; the title's next frame at 36 ms
-        // is one share later and must not be taken for an early one.
-        let c = Cadence { arrival: Some(t), interval: Some(interval), kept: Some(t + ms(30)), paired: true, parts: 6, ..Cadence::default() };
-        assert!(c.permit(t + ms(36), false));
-        assert!(!c.permit(t + ms(32), false));
-        // 2x as before: a quarter of the frame.
-        let c = Cadence { parts: 0, kept: Some(t + ms(18)), ..c };
-        assert!(c.permit(t + ms(36), false));
-        assert!(!c.permit(t + ms(24), false));
-    }
-
-    #[test]
-    fn mvfg_keeps_its_pictures_when_frame_times_swing() {
-        use super::{Cadence, Duration, Instant};
-        let ms = Duration::from_millis;
-        let t = Instant::now();
-        let mut c = Cadence { parts: 6, ..Cadence::default() };
-        // Steady: the frame time shared evenly.
-        c.arrive(t, true);
-        c.arrive(t + ms(36), true);
-        c.arrive(t + ms(72), true);
-        assert_eq!(c.step(6), ms(6));
-        // A long frame does not stretch the steps past the shorter one.
-        c.arrive(t + ms(132), true);
-        assert_eq!(c.interval, Some(ms(48)));
-        assert_eq!(c.step(6), ms(36) / 6);
-        // Never under two thirds of the average, so the spacing holds.
-        c.arrive(t + ms(142), true);
-        let interval = c.interval.unwrap();
-        assert_eq!(c.step(6), interval * 2 / 3 / 6);
-        assert!(c.step(6) >= c.margin(interval));
-        // An early frame waits a step; a late one starts at once and is shown.
-        c.kept = Some(t);
-        c.paired = true;
-        let step = c.step(6);
-        assert_eq!(c.first_later(t + step / 2, step), Some(t + step));
-        assert_eq!(c.first_later(t + step, step), None);
-        assert!(c.permit(t + step, false));
-        assert!(c.permit(t + interval * 2, false));
-    }
-
-    #[test]
     fn kept_retries_only_before_a_call_and_never_creates_a_failed_pair() {
         use super::{Duration, Instant, Show, deliver_kept};
         let t = Instant::now();
@@ -3317,13 +3462,13 @@ mod tests {
                 Show::Called { entered: t, returned: t, hr }
             });
             assert_eq!(calls, 1);
-            assert_eq!(show.due(Duration::from_millis(20)).is_some(), hr == 0);
+            assert_eq!(show.due(Duration::from_millis(20), None).is_some(), hr == 0);
         }
         for paired in [true, false] {
             let mut calls = 0;
             let show = deliver_kept(paired, || { calls += 1; Show::NotSubmitted });
             assert_eq!(calls, if paired { 2 } else { 1 });
-            assert!(show.due(Duration::from_millis(20)).is_none());
+            assert!(show.due(Duration::from_millis(20), None).is_none());
         }
     }
 
@@ -3340,6 +3485,26 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn history_gap_enforces_both_strict_limits_and_recovers() {
+        use super::{Duration, history_gap};
+        let ms = Duration::from_millis;
+        let mut usual = None;
+        assert!(!history_gap(&mut usual, ms(0)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert!(!history_gap(&mut usual, ms(48)));
+        assert_eq!(usual, Some(ms(20)));
+        assert!(history_gap(&mut usual, ms(60) + Duration::from_micros(1)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(40)));
+        assert!(!history_gap(&mut usual, ms(100)));
+        assert!(history_gap(&mut usual, ms(100) + Duration::from_micros(1)));
+        assert!(history_gap(&mut usual, ms(200)));
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert_eq!(usual, Some(ms(16)));
     }
 
     #[test]
@@ -3555,16 +3720,40 @@ mod tests {
         }
     }
 
-    /// The only test here that writes the shared observation.
+    #[test]
+    fn dlssg_failed_query_or_bad_status_releases_reserve() {
+        for active in 1..=3 {
+            assert_eq!(super::streamline_reserve(active, Some((0, 1, 3))), active);
+            assert_eq!(super::streamline_reserve(active, None), 0);
+            assert_eq!(super::streamline_reserve(active, Some((2, 4, 3))), 0);
+        }
+    }
+
+    // Serialize the two tests that write the shared observation and reserve.
+    static STREAMLINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn streamline_reserve_survives_a_pause() {
+        let _guard = STREAMLINE_TEST.lock().unwrap();
+        super::note_streamline(1, true, Some((0, 2, 1)));
+        for _ in 0..2 {
+            super::pause_streamline();
+            assert_eq!(super::reserved_generated_each(), 1);
+            assert_eq!(super::live().running, None);
+        }
+        super::forget_streamline();
+        assert_eq!(super::reserved_generated_each(), 0);
+    }
+
     #[test]
     fn f10_sees_generation_only_while_streamline_shows_generated_frames() {
-        use super::{Backend, GENERATED_EACH, OBSERVED, Relaxed, before_resize, forget_streamline, note_streamline};
+        use super::{Backend, OBSERVED, before_resize, forget_streamline, note_streamline, pause_streamline};
+        let _guard = STREAMLINE_TEST.lock().unwrap();
         let running = || super::live().running;
         let generate = || note_streamline(3, true, Some((0, 4, 3)));
-        // 4x is asked for throughout, as it is during a pause.
-        GENERATED_EACH.store(3, Relaxed);
-        assert_eq!(running(), None, "asked for is not generating");
+        assert_eq!(running(), None, "no present observed yet");
         generate();
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), Some((Backend::Dlss, 4)));
         // A late count never passes the rate asked for.
         note_streamline(1, true, Some((0, 4, 3)));
@@ -3572,22 +3761,28 @@ mod tests {
 
         // A failed or single present, an error, no reading, and a reading
         // across a pause or a camera cut.
-        for (continuous, state) in [
-            (true, Some((0, 1, 3))), (true, Some((0, 0, 3))), (true, Some((2, 4, 3))), (true, None), (false, Some((0, 4, 3))),
+        for (continuous, state, reserved) in [
+            (true, Some((0, 1, 3)), 3),
+            (true, Some((0, 0, 3)), 3),
+            (true, Some((2, 4, 3)), 0),
+            (true, None, 0),
+            (false, Some((0, 4, 3)), 3),
         ] {
             generate();
             note_streamline(3, continuous, state);
             assert_eq!(running(), None, "{continuous} {state:?}");
+            assert_eq!(super::reserved_generated_each(), reserved, "{continuous} {state:?}");
         }
         generate();
-        forget_streamline();
+        pause_streamline();
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), None, "paused for a frame without inputs");
         for backend in Backend::ALL {
             OBSERVED.shown(backend, 2);
             before_resize();
             assert_eq!(running(), None, "{backend:?} across a resize");
         }
-        GENERATED_EACH.store(0, Relaxed);
+        forget_streamline();
     }
 
     #[test]
@@ -3610,6 +3805,28 @@ mod tests {
         assert_eq!(super::reflex_present_frame(true, 42), 42);
         assert_eq!(super::reflex_present_frame(false, 42), 0);
         assert_eq!(super::reflex_present_frame(true, 0), 0);
+    }
+
+    #[test]
+    fn shown_extra_requires_an_accepted_base_present() {
+        assert_eq!(super::shown_extra(true, 0, 2, true, 0, 1), 1);
+        assert_eq!(super::shown_extra(true, 0, 1, true, 3, 2), 2);
+        assert_eq!(super::shown_extra(true, 0, 1, false, 3, 2), 0);
+        // Occluded or failed base Present must never fabricate generated frames on F9.
+        assert_eq!(super::shown_extra(false, 0, 2, true, 0, 1), 0);
+        assert_eq!(super::shown_extra(false, 0, 1, true, 3, 2), 0);
+    }
+}
+
+fn shown_extra(accepted: bool, status: u32, presented: u32, focused: bool, grace: u32, active_count: u32) -> u32 {
+    if !accepted {
+        0
+    } else if presented >= 2 {
+        presented - 1
+    } else if status == 0 && focused && grace > 0 {
+        active_count
+    } else {
+        0
     }
 }
 
