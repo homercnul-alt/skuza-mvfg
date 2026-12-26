@@ -12,11 +12,25 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 /// The slider, 0 to 10; anything else before the title has told it.
 static STRENGTH: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// `LARP_RUMBLE=0`: no vibration at all this run, on any pad: motors, haptics
+/// and trigger effects, whatever the title's own slider says.
+fn silenced() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| silences(std::env::var("LARP_RUMBLE").ok().as_deref()))
+}
+
+fn silences(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Feedback(u32);
 
 impl Feedback {
     pub(super) fn current() -> Self {
+        if silenced() {
+            return Self(1);
+        }
         Self(GENERATION.load(Ordering::Acquire))
     }
 
@@ -66,6 +80,11 @@ pub(crate) fn set_feedback_strength(strength: u32) {
     if strength <= 10 {
         STRENGTH.store(strength, Ordering::Release);
     }
+    if silenced() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("controller feedback: off (LARP_RUMBLE=0)"));
+        return;
+    }
     let previous = Feedback::current();
     let next = previous.with_strength(strength);
     if previous != next {
@@ -110,6 +129,16 @@ impl Motors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_off_word_silences_every_vibration() {
+        assert!(["0", "off", " OFF ", "false", "no"].iter().all(|v| silences(Some(v))));
+        assert!([None, Some(""), Some("1"), Some("on"), Some("x")].iter().all(|v| !silences(*v)));
+        let off = Feedback(1);
+        assert!(!off.enabled() && !off.allows());
+        assert_eq!(off.motors(1, 2), Motors::default());
+        assert_eq!(Feedback::default().motors(1, 2).at(off), (0, 0));
+    }
 
     #[test]
     fn nonzero_strength_preserves_title_levels_and_invalid_values_do_nothing() {

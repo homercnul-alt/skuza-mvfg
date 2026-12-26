@@ -24,6 +24,8 @@ and the commits after it hold all the changes below.
   start menus. A launcher can wait for it before starting its tools.
 - **`larp_mod_start` export for mods**: if a mod in `mods\` exports `extern "system" fn larp_mod_start()`, it is
   called once, right after the mod is loaded, outside the loader lock. Mods without it load as before.
+- **`LARP_RUMBLE=0`**: turns off every controller vibration for the run (motors, DualSense haptics and trigger effects),
+  whatever the in-game slider says. The controller's speaker is not affected.
 
 ## Tested
 
